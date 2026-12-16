@@ -1,0 +1,1 @@
+Aegis Play Integrity module. TEESimulator-RS + PlayIntegrityFork, controlled via Aegis Companion App.

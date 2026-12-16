@@ -1,0 +1,6 @@
+id=tricky_store
+name=Aegis
+version=v1.0.2-alpha
+versionCode=1002
+author=NoxBits
+description=Play Integrity attestation and keybox engine (TEESimulator-RS + PlayIntegrityFork) with native Aegis system manager.

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Aegis</string>
+    <string name="app_language">Idioma de la aplicación</string>
+    <string name="app_language_description">Elige el idioma de visualización para Aegis</string>
+    <string name="language_system_default">Predeterminado del sistema</string>
+</resources>

@@ -1,0 +1,38 @@
+# Build & IDE outputs
+.platform/
+.gradle/
+.idea/
+.cxx/
+captures/
+build/
+app/build/
+dist/
+*.iml
+local.properties
+
+# Signing keys & credentials
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+keystore.properties
+signing.properties
+
+# Release artifacts & sensitive local data
+module/aegis.apk
+module/keybox.xml
+**/keybox.xml
+**/custom.pif.prop
+**/pif.json
+*.apk
+*.aab
+*.zip
+*.tar.gz
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
