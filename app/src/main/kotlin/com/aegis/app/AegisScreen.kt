@@ -1,5 +1,6 @@
 package com.aegis.app
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -63,6 +64,8 @@ private enum class ActiveSheet {
 fun AegisAppScreen(
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
+    openUpdateRequested: Boolean = false,
+    onConsumeOpenUpdate: () -> Unit = {},
 ) {
     // Observe configuration changes so language updates immediately across the screen
     LocalConfiguration.current
@@ -95,9 +98,33 @@ fun AegisAppScreen(
     var updateFlashError by remember { mutableStateOf<String?>(null) }
     var rootDialogDismissed by rememberSaveable { mutableStateOf(false) }
     var checkingRoot by remember { mutableStateOf(false) }
+    var updateNotifEnabled by remember {
+        mutableStateOf(
+            AegisUpdateNotifier.isEnabled(context) &&
+                AegisUpdateNotifier.hasNotificationPermission(context)
+        )
+    }
 
     val prefs = remember {
         context.getSharedPreferences("aegis_prefs", android.content.Context.MODE_PRIVATE)
+    }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            AegisUpdateNotifier.setEnabled(context, true)
+            updateNotifEnabled = true
+            scope.launch {
+                snackbarHostState.showSnackbar(translateText("Notifikasi pembaruan diaktifkan"))
+            }
+        } else {
+            AegisUpdateNotifier.setEnabled(context, false)
+            updateNotifEnabled = false
+            scope.launch {
+                snackbarHostState.showSnackbar(translateText("Izin notifikasi ditolak"))
+            }
+        }
     }
 
     val deviceLabel = remember {
@@ -116,6 +143,8 @@ fun AegisAppScreen(
             updateInfo = info
             checkingUpdate = false
             if (info.isUpdateAvailable) {
+                AegisUpdateNotifier.dismissNotification(context)
+                AegisUpdateNotifier.markNotifiedTag(context, info.latestTag)
                 val skipped = prefs.getString("skipped_update_tag", "").orEmpty()
                 if (manual || skipped != info.latestTag) {
                     updateFlashError = null
@@ -173,6 +202,7 @@ fun AegisAppScreen(
                 AegisRootBridge.loadFullState(context)
             }
             uiState = loaded
+            prefs.edit().putString("last_module_version", loaded.status.moduleVersion).apply()
             if (loaded.status.rootGranted) {
                 refreshAudit()
                 refreshVaultAndInspect(checkOnline = true)
@@ -204,6 +234,30 @@ fun AegisAppScreen(
 
     LaunchedEffect(Unit) {
         refreshAll()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            AegisUpdateNotifier.isEnabled(context) &&
+            !AegisUpdateNotifier.hasNotificationPermission(context) &&
+            !prefs.getBoolean("notif_perm_prompted", false)
+        ) {
+            prefs.edit().putBoolean("notif_perm_prompted", true).apply()
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            AegisUpdateNotifier.syncSchedule(context)
+        }
+    }
+
+    LaunchedEffect(openUpdateRequested, uiState.isLoading) {
+        if (openUpdateRequested && !uiState.isLoading) {
+            onConsumeOpenUpdate()
+            AegisUpdateNotifier.dismissNotification(context)
+            val existing = updateInfo
+            if (existing != null && existing.isUpdateAvailable) {
+                updateFlashError = null
+                showUpdateDialog = true
+            } else {
+                checkForUpdates(uiState.status.moduleVersion, manual = true)
+            }
+        }
     }
 
     val keyboxPicker = rememberLauncherForActivityResult(
@@ -544,6 +598,17 @@ fun AegisAppScreen(
                                             block = {
                                                 if (next) AegisRootBridge.switchToAutoKeybox(uiState.config.keyboxUrl)
                                                 else AegisRootBridge.setConfigValue("auto_keybox", "0")
+                                            },
+                                            onDone = { res ->
+                                                if (next) {
+                                                    refreshVaultAndInspect(checkOnline = true)
+                                                    scope.launch {
+                                                        snackbarHostState.showSnackbar(
+                                                            if (res.isSuccess) translateText("Keybox otomatis disinkronkan")
+                                                            else res.stderr.ifBlank { translateText("Gagal menyinkronkan keybox dari Gist") }
+                                                        )
+                                                    }
+                                                }
                                             }
                                         )
                                     }
@@ -904,7 +969,16 @@ fun AegisAppScreen(
                                                 runTask(
                                                     busyLabel = translateText("Menyinkronkan keybox otomatis..."),
                                                     optimisticState = uiState.copy(config = nextCfg),
-                                                    block = { AegisRootBridge.switchToAutoKeybox(uiState.config.keyboxUrl) }
+                                                    block = { AegisRootBridge.switchToAutoKeybox(uiState.config.keyboxUrl) },
+                                                    onDone = { res ->
+                                                        refreshVaultAndInspect(checkOnline = true)
+                                                        scope.launch {
+                                                            snackbarHostState.showSnackbar(
+                                                                if (res.isSuccess) translateText("Mode Keybox Otomatis diaktifkan")
+                                                                else res.stderr.ifBlank { translateText("Gagal menyinkronkan keybox dari Gist") }
+                                                            )
+                                                        }
+                                                    }
                                                 )
                                             }
                                         }
@@ -919,6 +993,7 @@ fun AegisAppScreen(
                                 KeyboxRevocationState.VALID -> "Valid"
                                 KeyboxRevocationState.REVOKED -> "Revoked"
                                 KeyboxRevocationState.EXPIRED -> "Expired"
+                                KeyboxRevocationState.INVALID -> "Invalid"
                                 KeyboxRevocationState.ERROR -> "Error"
                                 KeyboxRevocationState.UNKNOWN ->
                                     if (vaultItems.isNotEmpty()) uiFormat("%d profil", vaultItems.size) else uiText("Cek")
@@ -947,7 +1022,7 @@ fun AegisAppScreen(
                                 },
                                 onClick = {
                                     activeSheet = ActiveSheet.KEYBOX_VAULT
-                                    refreshVaultAndInspect(checkOnline = false)
+                                    refreshVaultAndInspect(checkOnline = true)
                                 }
                             )
                         }
@@ -1460,6 +1535,44 @@ fun AegisAppScreen(
 
                             HorizontalDivider(color = colors.borderSoft)
 
+                            val toggleUpdateNotif = { next: Boolean ->
+                                if (next) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                        !AegisUpdateNotifier.hasNotificationPermission(context)
+                                    ) {
+                                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        AegisUpdateNotifier.setEnabled(context, true)
+                                        updateNotifEnabled = true
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar(translateText("Notifikasi pembaruan diaktifkan"))
+                                        }
+                                    }
+                                } else {
+                                    AegisUpdateNotifier.setEnabled(context, false)
+                                    updateNotifEnabled = false
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar(translateText("Notifikasi pembaruan dinonaktifkan"))
+                                    }
+                                }
+                            }
+                            SettingListRow(
+                                icon = AegisIconType.BELL,
+                                iconBg = if (updateNotifEnabled) colors.okSoft else colors.accentSoft,
+                                iconTint = if (updateNotifEnabled) colors.okText else colors.accent,
+                                title = uiText("Notifikasi pembaruan"),
+                                subtitle = uiText("Cek berkala tiap 6 jam & beri tahu saat ada rilis baru"),
+                                trailing = {
+                                    CapsuleSwitch(
+                                        checked = updateNotifEnabled,
+                                        onCheckedChange = { toggleUpdateNotif(it) }
+                                    )
+                                },
+                                onClick = { toggleUpdateNotif(!updateNotifEnabled) }
+                            )
+
+                            HorizontalDivider(color = colors.borderSoft)
+
                             SettingListRow(
                                 icon = AegisIconType.COFFEE,
                                 iconBg = colors.warnSoft,
@@ -1741,18 +1854,24 @@ fun AegisAppScreen(
                             }
                         )
                     },
-                    onApplyAuto = {
-                        val nextCfg = uiState.config.copy(customKeybox = false, autoKeybox = true)
+                    onApplyAuto = { urlInput ->
+                        val normalized = AegisRootBridge.normalizeKeyboxUrl(urlInput)
+                        val nextCfg = uiState.config.copy(
+                            customKeybox = false,
+                            autoKeybox = true,
+                            keyboxUrl = normalized,
+                        )
                         activeSheet = ActiveSheet.NONE
                         runTask(
                             busyLabel = translateText("Menyinkronkan keybox otomatis..."),
                             optimisticState = uiState.copy(config = nextCfg),
-                            block = { AegisRootBridge.switchToAutoKeybox(uiState.config.keyboxUrl) },
-                            onDone = {
+                            block = { AegisRootBridge.switchToAutoKeybox(normalized) },
+                            onDone = { res ->
                                 refreshVaultAndInspect(checkOnline = true)
                                 scope.launch {
                                     snackbarHostState.showSnackbar(
-                                        translateText("Mode Keybox Otomatis diaktifkan")
+                                        if (res.isSuccess) translateText("Mode Keybox Otomatis diaktifkan")
+                                        else res.stderr.ifBlank { translateText("Gagal mengunduh keybox dari Gist") }
                                     )
                                 }
                             }
@@ -2013,6 +2132,7 @@ fun AegisAppScreen(
             },
             onSkipVersion = {
                 prefs.edit().putString("skipped_update_tag", activeUpdate.latestTag).apply()
+                AegisUpdateNotifier.dismissNotification(context)
                 showUpdateDialog = false
             },
             onDismiss = {
@@ -2037,7 +2157,8 @@ private fun HeroIntegrityCard(
     val kbVerifiedOk = kbFileOk && when (keyboxInspection.revocationState) {
         KeyboxRevocationState.VALID -> true
         KeyboxRevocationState.REVOKED,
-        KeyboxRevocationState.EXPIRED -> false
+        KeyboxRevocationState.EXPIRED,
+        KeyboxRevocationState.INVALID -> false
         KeyboxRevocationState.ERROR,
         KeyboxRevocationState.UNKNOWN -> false
     }
@@ -2123,6 +2244,13 @@ private fun HeroIntegrityCard(
                     dotColor = Color(0xFFFBBF24)
                     pillTextColor = Color(0xFFFEF3C7)
                     pillText = uiText("Keybox kedaluwarsa")
+                }
+                keyboxInspection.revocationState == KeyboxRevocationState.INVALID -> {
+                    pillBg = Color(0x38EF4444)
+                    pillBorder = Color(0x73FCA5A5)
+                    dotColor = Color(0xFFF87171)
+                    pillTextColor = Color(0xFFFEE2E2)
+                    pillText = uiText("Keybox tidak valid")
                 }
                 keyboxInspection.revocationState == KeyboxRevocationState.ERROR -> {
                     pillBg = Color(0x38F59E0B)
@@ -2956,10 +3084,11 @@ private fun KeyboxSheetContent(
     status: AegisSystemStatus,
     onPickXmlFile: () -> Unit,
     onApplyManualXml: (String, String) -> Unit,
-    onApplyAuto: () -> Unit,
+    onApplyAuto: (String) -> Unit,
 ) {
     val colors = LocalAegisColors.current
     var pasteXml by remember { mutableStateOf("") }
+    var gistUrlInput by remember(config.keyboxUrl) { mutableStateOf(config.keyboxUrl) }
 
     Column(
         modifier = Modifier
@@ -2973,11 +3102,35 @@ private fun KeyboxSheetContent(
             if (config.customKeybox) {
                 uiFormat("Keybox manual aktif (%s).", status.keyboxName.ifBlank { "keybox.xml" })
             } else {
-                uiText("Mode otomatis aktif. Impor berkas XML atau tempel isi XML langsung.")
+                uiText("Mode otomatis aktif. Impor berkas XML, tempel isi XML, atau perbarui tautan Gist.")
             },
             color = colors.textSecondary,
             fontSize = 12.sp,
         )
+
+        OutlinedTextField(
+            value = gistUrlInput,
+            onValueChange = { gistUrlInput = it },
+            label = { Text(uiText("URL Raw Gist (Otomatis)"), fontSize = 12.sp) },
+            placeholder = { Text(AegisConfig.DEFAULT_KEYBOX_URL, fontSize = 11.5.sp) },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        OutlinedButton(
+            onClick = { onApplyAuto(gistUrlInput) },
+            shape = CircleShape,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = if (config.customKeybox) uiText("Aktifkan Mode Otomatis & Sinkronkan") else uiText("Simpan URL & Sinkronkan Sekarang"),
+                color = colors.cyan,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+
+        HorizontalDivider(color = colors.borderSoft)
 
         Button(
             onClick = onPickXmlFile,
@@ -3008,14 +3161,6 @@ private fun KeyboxSheetContent(
             Text(uiText("Terapkan XML yang Ditempel"), fontWeight = FontWeight.Bold)
         }
 
-        if (config.customKeybox) {
-            TextButton(
-                onClick = onApplyAuto,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(uiText("Kembalikan ke Mode Otomatis"), color = colors.cyan, fontWeight = FontWeight.Bold)
-            }
-        }
         Spacer(modifier = Modifier.height(16.dp))
     }
 }
@@ -4185,6 +4330,7 @@ private fun KeyboxVaultSheetContent(
         KeyboxRevocationState.VALID -> Triple(colors.okSoft, colors.okText, "VALID")
         KeyboxRevocationState.REVOKED -> Triple(colors.dangerSoft, colors.dangerText, "REVOKED")
         KeyboxRevocationState.EXPIRED -> Triple(colors.warnSoft, colors.warnText, "EXPIRED")
+        KeyboxRevocationState.INVALID -> Triple(colors.dangerSoft, colors.dangerText, "INVALID")
         KeyboxRevocationState.ERROR -> Triple(colors.dangerSoft, colors.dangerText, "ERROR")
         KeyboxRevocationState.UNKNOWN -> Triple(colors.accentSoft, colors.accent, uiText("LOKAL"))
     }
@@ -4244,15 +4390,31 @@ private fun KeyboxVaultSheetContent(
                     fontSize = 12.sp,
                 )
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     PillTag(text = "EC: ${inspection.ecKeyCount}", isPositive = inspection.ecKeyCount > 0)
                     PillTag(text = "RSA: ${inspection.rsaKeyCount}", isPositive = inspection.rsaKeyCount > 0)
                     PillTag(text = "Cert: ${inspection.certCount}", isPositive = inspection.certCount > 0)
+                    if (inspection.rootType.isNotBlank()) {
+                        val rootOk = inspection.rootType.startsWith("Google", ignoreCase = true)
+                        PillTag(text = inspection.rootType, isPositive = rootOk)
+                    }
                     if (inspection.earliestExpiry.isNotBlank()) {
                         PillTag(text = inspection.earliestExpiry, isPositive = !inspection.isExpired)
                     }
+                    if (inspection.crlCheckedCount > 0) {
+                        PillTag(text = "CRL: ${inspection.crlCheckedCount}", isPositive = true)
+                    }
+                }
+                if (inspection.warnings.isNotEmpty()) {
+                    Text(
+                        text = inspection.warnings.joinToString(" · "),
+                        color = colors.warnText,
+                        fontSize = 11.5.sp,
+                    )
                 }
                 if (inspection.revokedSerials.isNotEmpty()) {
                     Text(
@@ -4262,6 +4424,10 @@ private fun KeyboxVaultSheetContent(
                         fontFamily = FontFamily.Monospace,
                     )
                 }
+
+                val needsFallback = inspection.revocationState == KeyboxRevocationState.REVOKED ||
+                    inspection.revocationState == KeyboxRevocationState.INVALID ||
+                    inspection.revocationState == KeyboxRevocationState.EXPIRED
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -4296,12 +4462,12 @@ private fun KeyboxVaultSheetContent(
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(
                                 1.dp,
-                                if (inspection.revocationState == KeyboxRevocationState.REVOKED) colors.dangerText else colors.borderSoft
+                                if (needsFallback) colors.dangerText else colors.borderSoft
                             ),
                         ) {
                             Text(
                                 text = "Auto-Fallback",
-                                color = if (inspection.revocationState == KeyboxRevocationState.REVOKED) colors.dangerText else colors.textPrimary,
+                                color = if (needsFallback) colors.dangerText else colors.textPrimary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -4630,7 +4796,7 @@ private fun CreditsSheetContent(
                             fontWeight = FontWeight.Bold,
                         )
                         PillTag(
-                            text = "by NoxBits · ${moduleVersion.ifBlank { "v1.0.2-alpha" }}",
+                            text = "by NoxBits · ${moduleVersion.ifBlank { "v1.0.3-alpha" }}",
                             isPositive = false,
                         )
                     }

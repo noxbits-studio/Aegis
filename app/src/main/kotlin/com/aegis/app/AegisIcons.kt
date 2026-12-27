@@ -49,6 +49,7 @@ enum class AegisIconType {
     ARCHIVE,
     LOCK,
     COFFEE,
+    BELL,
 }
 
 // Bentuk yang sama dengan ikon launcher (res/drawable/ic_launcher_foreground.xml)
@@ -500,6 +501,26 @@ fun LucideIcon(
                 drawPath(handle, tint, style = stroke)
                 drawLine(tint, Offset(7.5f * u, 3.5f * u), Offset(7.5f * u, 6f * u), sw, StrokeCap.Round)
                 drawLine(tint, Offset(11.5f * u, 3.5f * u), Offset(11.5f * u, 6f * u), sw, StrokeCap.Round)
+            }
+
+            AegisIconType.BELL -> {
+                val bell = Path().apply {
+                    moveTo(6f * u, 16f * u)
+                    lineTo(6f * u, 10f * u)
+                    cubicTo(6f * u, 6.7f * u, 8.7f * u, 4f * u, 12f * u, 4f * u)
+                    cubicTo(15.3f * u, 4f * u, 18f * u, 6.7f * u, 18f * u, 10f * u)
+                    lineTo(18f * u, 16f * u)
+                    lineTo(20f * u, 18f * u)
+                    lineTo(4f * u, 18f * u)
+                    close()
+                }
+                drawPath(bell, tint, style = stroke)
+                val clapper = Path().apply {
+                    moveTo(10f * u, 18.5f * u)
+                    cubicTo(10.3f * u, 20.2f * u, 11.1f * u, 21f * u, 12f * u, 21f * u)
+                    cubicTo(12.9f * u, 21f * u, 13.7f * u, 20.2f * u, 14f * u, 18.5f * u)
+                }
+                drawPath(clapper, tint, style = stroke)
             }
         }
     }

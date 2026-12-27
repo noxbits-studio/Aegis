@@ -44,7 +44,7 @@ row() { printf '%-8s %s\n' "[$1]" "$2"; }
 sub() { printf '         %s\n' "$1"; }
 
 # --- Header first: print BEFORE any init that might hang or fail. ---
-echo "AEGIS · ${VER:-v1.0.2-alpha}"
+echo "AEGIS · ${VER:-v1.0.3-alpha}"
 echo "$LINE"
 
 # Centralized settings/state/logs (see aegis_store.sh).

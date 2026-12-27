@@ -6,7 +6,7 @@
 #   2  no change (already up to date / custom_keybox active)
 #   1  fetch / verify failed (existing keybox preserved)
 
-DEFAULT_KEY_URL="https://gist.githubusercontent.com/noxbits-studio/3df96d7fefeb5ce699ed518b1b709fa6/raw/Keybox-001.xml"
+DEFAULT_KEY_URL="https://gist.githubusercontent.com/noxbits-studio/3df96d7fefeb5ce699ed518b1b709fa6/raw"
 
 CONFIG_DIR=/data/adb/tricky_store
 TARGET="$CONFIG_DIR/keybox.xml"
@@ -27,8 +27,22 @@ if ag_on custom_keybox; then
     exit 2
 fi
 
-KEY_URL="${KEYBOX_URL:-$(ag_get keybox_url)}"
-[ -n "$KEY_URL" ] || KEY_URL="$DEFAULT_KEY_URL"
+RAW_KEY_URL="${KEYBOX_URL:-$(ag_get keybox_url)}"
+[ -n "$RAW_KEY_URL" ] || RAW_KEY_URL="$DEFAULT_KEY_URL"
+if command -v ag_normalize_keybox_url >/dev/null 2>&1; then
+    KEY_URL=$(ag_normalize_keybox_url "$RAW_KEY_URL")
+else
+    KEY_URL="$RAW_KEY_URL"
+    case "$KEY_URL" in
+        *3df96d7fefeb5ce699ed518b1b709fa6*)
+            KEY_URL="$DEFAULT_KEY_URL" ;;
+        */raw/*)
+            KEY_URL=$(printf '%s' "$KEY_URL" | sed -E 's#(/raw)/[0-9a-fA-F]{40}(/|$)#\1\2#') ;;
+    esac
+fi
+if [ -z "$KEYBOX_URL" ] && [ -n "$KEY_URL" ] && [ "$KEY_URL" != "$RAW_KEY_URL" ]; then
+    ag_set keybox_url "$KEY_URL"
+fi
 if [ -z "$KEY_URL" ]; then
     log "no keybox URL configured — skipping."
     exit 1
@@ -64,7 +78,7 @@ run_engine() {
     case "$1" in
         agfetch) [ -n "$ABI" ] && [ -f "$AGFETCH" ] && { [ -x "$AGFETCH" ] || chmod 0755 "$AGFETCH" 2>/dev/null; } && bounded 90 "$AGFETCH" -T 15 -o "$2" "$3" 2>/dev/null ;;
         bb)      [ -n "$BB" ] && bounded 90 "$BB" wget -q -T 20 -O "$2" "$3" 2>/dev/null ;;
-        curl)    command -v curl >/dev/null 2>&1 && bounded 90 curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 20 --max-time 85 -o "$2" "$3" 2>/dev/null ;;
+        curl)    command -v curl >/dev/null 2>&1 && bounded 90 curl -fsSL -H "Cache-Control: no-cache" -H "Pragma: no-cache" --connect-timeout 15 --speed-limit 1 --speed-time 20 --max-time 85 -o "$2" "$3" 2>/dev/null ;;
         wget)    command -v wget >/dev/null 2>&1 && bounded 90 wget -q -T 20 -O "$2" "$3" 2>/dev/null ;;
     esac
     [ -s "$2" ]
@@ -104,13 +118,21 @@ is_valid_keybox_xml() {
     printf '%s' "$_head" | grep -q "Keybox" && grep -qE '</Keybox>|<AndroidAttestation' "$1" 2>/dev/null
 }
 
-# ---- Fetch ----
+# ---- Fetch (with CDN cache-buster, falling back to plain URL) ----
 mkdir -p "$CONFIG_DIR"
 TMP=$(ag_tmp "keybox.$$")
 mkdir -p "$TMP"
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
-try_fetch "$TMP/raw" "$KEY_URL" || { log "download failed on all engines ($KEY_URL)"; exit 1; }
+CB_TS=$(date +%s 2>/dev/null)
+case "$KEY_URL" in
+    *\?*) FETCH_URL="${KEY_URL}&_cb=${CB_TS:-0}" ;;
+    *)    FETCH_URL="${KEY_URL}?_cb=${CB_TS:-0}" ;;
+esac
+
+if ! try_fetch "$TMP/raw" "$FETCH_URL" || ! is_valid_keybox_xml "$TMP/raw"; then
+    try_fetch "$TMP/raw" "$KEY_URL" || { log "download failed on all engines ($KEY_URL)"; exit 1; }
+fi
 
 if [ ! -s "$TMP/raw" ]; then
     log "downloaded file is empty."

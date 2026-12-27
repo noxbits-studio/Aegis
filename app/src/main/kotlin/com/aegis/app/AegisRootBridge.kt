@@ -5,21 +5,26 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.util.Base64
 import com.aegis.app.ui.localization.translateFormat
 import com.aegis.app.ui.localization.translateText
+import org.json.JSONArray
 import org.json.JSONObject
+import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.cert.CertificateFactory
+import java.security.cert.X509CRL
 import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.concurrent.thread
 
 object AegisRootBridge {
@@ -144,7 +149,7 @@ object AegisRootBridge {
         val rootGranted = probe.isSuccess && sections["ROOT"]?.trim() == "0"
         val modLines = sections["MOD"]?.lines().orEmpty()
         val moduleInstalled = modLines.getOrNull(0)?.trim() == "1"
-        val moduleVersion = modLines.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() } ?: "v1.0.2-alpha"
+        val moduleVersion = modLines.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() } ?: "v1.0.3-alpha"
 
         val cfgMap = parseKv(sections["CONFIG"].orEmpty())
         val stateMap = parseKv(sections["STATE"].orEmpty())
@@ -168,8 +173,7 @@ object AegisRootBridge {
             patchVendor = cfgMap["patch_vendor"].orEmpty(),
             patchBoot = cfgMap["patch_boot"].orEmpty(),
             intervalSec = cfgMap["interval_sec"]?.toIntOrNull()?.coerceAtLeast(60) ?: 3600,
-            keyboxUrl = cfgMap["keybox_url"]?.takeIf { it.isNotBlank() }
-                ?: AegisConfig.DEFAULT_KEYBOX_URL,
+            keyboxUrl = normalizeKeyboxUrl(cfgMap["keybox_url"].orEmpty()),
         )
 
         val defaultVendingFinger = Build.VERSION.SDK_INT >= 33
@@ -278,21 +282,159 @@ object AegisRootBridge {
         )
     }
 
-    fun syncKeyboxAndFingerprint(): ShellResult {
+    fun normalizeKeyboxUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) return AegisConfig.DEFAULT_KEYBOX_URL
+        if (trimmed.contains("3df96d7fefeb5ce699ed518b1b709fa6", ignoreCase = true)) {
+            return AegisConfig.DEFAULT_KEYBOX_URL
+        }
+        val gistPageMatch = Regex("""^https?://gist\.github\.com/([^/]+/[^/?#]+).*""", RegexOption.IGNORE_CASE)
+            .matchEntire(trimmed)
+        if (gistPageMatch != null) {
+            return "https://gist.githubusercontent.com/${gistPageMatch.groupValues[1]}/raw"
+        }
+        // Strip 40-char pinned commit hash after /raw/ so Gist updates always fetch the latest revision
+        return trimmed.replace(Regex("""(/raw)/[0-9a-fA-F]{40}(/|$)"""), "$1$2")
+    }
+
+    private fun appendCacheBuster(url: String): String {
+        val sep = if (url.contains("?")) "&" else "?"
+        return "$url${sep}_cb=${System.currentTimeMillis()}"
+    }
+
+    private fun downloadBytesDirect(url: String, connectTimeoutMs: Int = 10_000, readTimeoutMs: Int = 15_000): ByteArray? {
+        val candidates = listOf(appendCacheBuster(url), url).distinct()
+        for (candidate in candidates) {
+            try {
+                val conn = (URL(candidate).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    useCaches = false
+                    connectTimeout = connectTimeoutMs
+                    readTimeout = readTimeoutMs
+                    setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
+                    setRequestProperty("Pragma", "no-cache")
+                    setRequestProperty("User-Agent", "Aegis-Android")
+                }
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    val data = conn.inputStream.use { it.readBytes() }
+                    conn.disconnect()
+                    if (data.isNotEmpty()) return data
+                } else {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {
+                // Try next candidate
+            }
+        }
+        return null
+    }
+
+    private fun isValidKeyboxXml(xml: String): Boolean {
+        val trimmed = xml.trim()
+        if (trimmed.isEmpty()) return false
+        val head = trimmed.take(4096).lowercase(Locale.US)
+        if (head.contains("<!doctype") || head.contains("<html")) return false
+        return trimmed.contains("<Keybox") &&
+            (trimmed.contains("</Keybox>") || trimmed.contains("<AndroidAttestation"))
+    }
+
+    private fun fetchAndInstallAutoKeybox(gistUrl: String): ShellResult {
+        val cleanUrl = normalizeKeyboxUrl(gistUrl)
+        // Always persist the normalized URL first so shell scripts & future runs use it.
+        runRoot("sh \"$MOD_DIR/aegis_store.sh\" set keybox_url ${shQuote(cleanUrl)}", timeoutSec = 15L)
+
+        val directBytes = downloadBytesDirect(cleanUrl, connectTimeoutMs = 12_000, readTimeoutMs = 20_000)
+        val directXml = directBytes?.toString(StandardCharsets.UTF_8)?.trim().orEmpty()
+        if (isValidKeyboxXml(directXml)) {
+            val sentinel = "AEGIS_KB_EOF_${UUID.randomUUID().toString().replace("-", "")}"
+            val writeRes = runRoot(
+                """
+                mkdir -p "$CFG_DIR" "$AEGIS_DIR"
+                cat > "$CFG_DIR/keybox.xml.tmp" <<'$sentinel'
+$directXml
+$sentinel
+                if [ ! -s "$CFG_DIR/keybox.xml.tmp" ]; then
+                  rm -f "$CFG_DIR/keybox.xml.tmp"
+                  echo "Failed to stage keybox.xml" >&2
+                  exit 1
+                fi
+                SHA="sha256sum"
+                if ! command -v sha256sum >/dev/null 2>&1; then
+                  for b in /data/adb/magisk/busybox /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox; do
+                    [ -x "${'$'}b" ] && SHA="${'$'}b sha256sum" && break
+                  done
+                fi
+                OLD_H=""
+                NEW_H=""
+                [ -s "$CFG_DIR/keybox.xml" ] && OLD_H=${'$'}(${'$'}SHA < "$CFG_DIR/keybox.xml" 2>/dev/null | awk '{print tolower($1)}')
+                NEW_H=${'$'}(${'$'}SHA < "$CFG_DIR/keybox.xml.tmp" 2>/dev/null | awk '{print tolower($1)}')
+                if [ -n "${'$'}OLD_H" ] && [ "${'$'}OLD_H" = "${'$'}NEW_H" ]; then
+                  rm -f "$CFG_DIR/keybox.xml.tmp"
+                  echo "Keybox sudah versi terbaru"
+                  exit 0
+                fi
+                mv -f "$CFG_DIR/keybox.xml.tmp" "$CFG_DIR/keybox.xml" &&
+                chmod 600 "$CFG_DIR/keybox.xml" &&
+                ( . "$MOD_DIR/attest.sh" 2>/dev/null && command -v attest_notify >/dev/null 2>&1 && attest_notify ) >/dev/null 2>&1
+                ( . "$MOD_DIR/aegis_store.sh" 2>/dev/null && ag_killpi ) >/dev/null 2>&1
+                echo "Keybox diperbarui dari Gist"
+                exit 0
+                """.trimIndent(),
+                timeoutSec = 30L,
+            )
+            if (writeRes.isSuccess) return writeRes
+        }
+
+        // Fallback to module shell fetcher with normalized URL + cache-buster
+        val fetchUrl = appendCacheBuster(cleanUrl)
         return runRoot(
+            """
+            MODPATH="$MOD_DIR"
+            CONFIG_DIR="$CFG_DIR"
+            export MODPATH CONFIG_DIR
+            KEYBOX_URL=${shQuote(fetchUrl)} sh "$MOD_DIR/keybox_fetch.sh"
+            rc=$?
+            if [ "${'$'}rc" != "0" ] && [ "${'$'}rc" != "2" ]; then
+              KEYBOX_URL=${shQuote(cleanUrl)} sh "$MOD_DIR/keybox_fetch.sh"
+              rc=$?
+            fi
+            if [ "${'$'}rc" = "0" ] || [ "${'$'}rc" = "2" ]; then
+              ( . "$MOD_DIR/aegis_store.sh" 2>/dev/null && ag_killpi ) >/dev/null 2>&1
+              exit 0
+            fi
+            exit 1
+            """.trimIndent(),
+            timeoutSec = 90L,
+        )
+    }
+
+    fun syncKeyboxAndFingerprint(): ShellResult {
+        val cfgProbe = runRoot(
+            """
+            . "$MOD_DIR/aegis_store.sh" 2>/dev/null
+            echo "custom_keybox=${'$'}(ag_get custom_keybox 2>/dev/null)"
+            echo "keybox_url=${'$'}(ag_get keybox_url 2>/dev/null)"
+            """.trimIndent(),
+            timeoutSec = 15L,
+        )
+        val cfgKv = parseKv(cfgProbe.stdout)
+        val isCustomKb = cfgKv["custom_keybox"] == "1"
+        val kbUrl = normalizeKeyboxUrl(cfgKv["keybox_url"].orEmpty())
+
+        var kbOk = true
+        if (!isCustomKb) {
+            kbOk = fetchAndInstallAutoKeybox(kbUrl).isSuccess
+        }
+
+        val fpRes = runRoot(
             """
             MODPATH="$MOD_DIR"
             CONFIG_DIR="$CFG_DIR"
             export MODPATH CONFIG_DIR
             . "$MOD_DIR/aegis_store.sh" 2>/dev/null
             rc=0
-            if ! ag_on custom_keybox && [ -f "$MOD_DIR/keybox_fetch.sh" ]; then
-              sh "$MOD_DIR/keybox_fetch.sh"
-              kb_rc=$?
-              if [ "${'$'}kb_rc" != "0" ] && [ "${'$'}kb_rc" != "2" ]; then
-                rc=1
-              fi
-            fi
             if ! ag_on custom_pif; then
               fp_ok=0
               if [ -f "$MOD_DIR/engine.sh" ]; then
@@ -310,10 +452,18 @@ object AegisRootBridge {
             """.trimIndent(),
             timeoutSec = 180L,
         )
+        return if (kbOk && fpRes.isSuccess) {
+            fpRes
+        } else {
+            ShellResult(1, fpRes.stdout, fpRes.stderr.ifBlank { translateText("Gagal menyinkronkan keybox dari Gist") })
+        }
     }
 
     fun runModuleAction(): ShellResult {
-        return runRoot("AG_FAST=1 sh ${shQuote("$MOD_DIR/action.sh")}", timeoutSec = 180L)
+        val cfgProbe = runRoot("sh \"$MOD_DIR/aegis_store.sh\" get keybox_url 2>/dev/null", timeoutSec = 10L)
+        val normalizedUrl = normalizeKeyboxUrl(cfgProbe.stdout)
+        runRoot("sh \"$MOD_DIR/aegis_store.sh\" set keybox_url ${shQuote(normalizedUrl)}", timeoutSec = 10L)
+        return runRoot("AG_FAST=1 KEYBOX_URL=${shQuote(appendCacheBuster(normalizedUrl))} sh ${shQuote("$MOD_DIR/action.sh")}", timeoutSec = 180L)
     }
 
     fun collectLogs(): ShellResult {
@@ -471,26 +621,23 @@ object AegisRootBridge {
     }
 
     fun switchToAutoKeybox(gistUrl: String): ShellResult {
-        val cleanUrl = gistUrl.trim().ifBlank { AegisConfig.DEFAULT_KEYBOX_URL }
-        return runRoot(
+        val cleanUrl = normalizeKeyboxUrl(gistUrl)
+        runRoot(
             """
             sh "$MOD_DIR/aegis_store.sh" set keybox_url ${shQuote(cleanUrl)}
             sh "$MOD_DIR/aegis_store.sh" set custom_keybox 0
             sh "$MOD_DIR/aegis_store.sh" set auto_keybox 1
             sh "$MOD_DIR/aegis_store.sh" state-del keybox_name
             sh "$MOD_DIR/aegis_store.sh" state-del kb_name
-            sh "$MOD_DIR/keybox_fetch.sh"
-            rc=$?
-            if [ "${'$'}rc" = "0" ] || [ "${'$'}rc" = "2" ]; then
-              ( . "$MOD_DIR/aegis_store.sh" 2>/dev/null && ag_killpi ) >/dev/null 2>&1
-              echo "Mode Keybox Otomatis aktif"
-              exit 0
-            else
-              exit 1
-            fi
             """.trimIndent(),
-            timeoutSec = 120L,
+            timeoutSec = 20L,
         )
+        val fetchRes = fetchAndInstallAutoKeybox(cleanUrl)
+        return if (fetchRes.isSuccess) {
+            ShellResult(0, translateText("Mode Keybox Otomatis aktif"), "")
+        } else {
+            ShellResult(1, fetchRes.stdout, fetchRes.stderr.ifBlank { translateText("Gagal mengunduh keybox dari Gist") })
+        }
     }
 
     // --- Manual & Auto Fingerprint (pif.json / pif.prop) Management ---
@@ -828,28 +975,38 @@ object AegisRootBridge {
     private const val VAULT_DIR = "/data/adb/tricky_store/aegis/vault"
     private const val GOOGLE_REVOCATION_URL = "https://android.googleapis.com/attestation/status"
 
-    private fun fetchRevocationEntries(): JSONObject? {
-        // 1. Direct HTTPS via Android stack
-        try {
-            val conn = (URL(GOOGLE_REVOCATION_URL).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 12_000
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("Cache-Control", "no-cache")
+    private val KNOWN_GOOGLE_HW_ROOT_SERIALS = setOf(
+        "f92009e853b6b045",
+        "c8a2e9bccf597c2fb6dc4bbad2eed2cf",
+        "e8fa196314d2fa18",
+    )
+
+    private val KNOWN_AOSP_SW_ROOT_SERIALS = setOf(
+        "a2059ed10e435b57",
+        "ff94d9dd9f07c80c",
+    )
+
+    private data class ParsedKeyBlock(
+        val algorithm: String,
+        val hasPrivateKey: Boolean,
+        val certificates: List<X509Certificate>,
+    )
+
+    private fun fetchUrlBytesWithRootFallback(url: String): ByteArray? {
+        val directUrls = buildList {
+            if (url.startsWith("http://", ignoreCase = true)) {
+                add("https://" + url.removePrefix("http://"))
             }
-            if (conn.responseCode in 200..299) {
-                val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-                conn.disconnect()
-                val json = JSONObject(body)
-                return json.optJSONObject("entries")
-            }
-            conn.disconnect()
-        } catch (_: Exception) {
-            // Fall through to root agfetch/curl fallback
+            add(url)
+        }.distinct()
+
+        for (candidate in directUrls) {
+            val bytes = downloadBytesDirect(candidate, connectTimeoutMs = 8_000, readTimeoutMs = 12_000)
+            if (bytes != null && bytes.isNotEmpty()) return bytes
         }
 
-        // 2. Fallback via root agfetch / curl
+        // Root shell fallback (also handles cleartext http:// CRLs if HTTPS upgrade fails)
+        val qUrl = shQuote(url)
         val res = runRoot(
             """
             ABI=""
@@ -857,19 +1014,187 @@ object AegisRootBridge {
               aarch64) ABI=arm64-v8a ;;
               armv7*|armv8l) ABI=armeabi-v7a ;;
             esac
+            TMP="/data/local/tmp/aegis_dl_${'$'}${'$'}"
+            rm -f "${'$'}TMP"
             if [ -n "${'$'}ABI" ] && [ -x "$MOD_DIR/bin/${'$'}ABI/agfetch" ]; then
-              "$MOD_DIR/bin/${'$'}ABI/agfetch" -T 15 "$GOOGLE_REVOCATION_URL" 2>/dev/null
+              "$MOD_DIR/bin/${'$'}ABI/agfetch" -T 15 -o "${'$'}TMP" $qUrl 2>/dev/null
             elif command -v curl >/dev/null 2>&1; then
-              curl -fsSL --connect-timeout 10 --max-time 15 "$GOOGLE_REVOCATION_URL" 2>/dev/null
+              curl -fsSL -H "Cache-Control: no-cache" --connect-timeout 10 --max-time 15 -o "${'$'}TMP" $qUrl 2>/dev/null
+            elif command -v wget >/dev/null 2>&1; then
+              wget -q -T 15 -O "${'$'}TMP" $qUrl 2>/dev/null
             fi
+            if [ -s "${'$'}TMP" ]; then
+              base64 "${'$'}TMP" 2>/dev/null | tr -d '\r\n'
+            fi
+            rm -f "${'$'}TMP"
             """.trimIndent(),
             timeoutSec = 25L,
         )
-        if (res.isSuccess && res.stdout.startsWith("{")) {
+        if (res.isSuccess && res.stdout.isNotBlank()) {
             return try {
-                JSONObject(res.stdout).optJSONObject("entries")
+                Base64.decode(res.stdout, Base64.DEFAULT)
             } catch (_: Exception) {
                 null
+            }
+        }
+        return null
+    }
+
+    private fun fetchRevocationEntries(): JSONObject? {
+        val bytes = fetchUrlBytesWithRootFallback(GOOGLE_REVOCATION_URL) ?: return null
+        val body = bytes.toString(StandardCharsets.UTF_8).trim()
+        if (!body.startsWith("{")) return null
+        return try {
+            JSONObject(body).optJSONObject("entries")
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun normalizePemBlock(rawPem: String): String {
+        return rawPem.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+    }
+
+    private fun parsePemCertificate(certFactory: CertificateFactory, rawPem: String): X509Certificate? {
+        val normalized = normalizePemBlock(rawPem)
+        if (!normalized.contains("BEGIN CERTIFICATE")) return null
+        return try {
+            certFactory.generateCertificate(
+                ByteArrayInputStream(normalized.toByteArray(StandardCharsets.UTF_8))
+            ) as? X509Certificate
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractKeyBlocks(xmlContent: String, certFactory: CertificateFactory): List<ParsedKeyBlock> {
+        val blocks = mutableListOf<ParsedKeyBlock>()
+        try {
+            val dbf = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = false
+                isExpandEntityReferences = false
+            }
+            val doc = dbf.newDocumentBuilder().parse(
+                ByteArrayInputStream(xmlContent.trim().toByteArray(StandardCharsets.UTF_8))
+            )
+            val keyNodes = doc.getElementsByTagName("Key")
+            for (i in 0 until keyNodes.length) {
+                val keyEl = keyNodes.item(i) as? Element ?: continue
+                val algo = keyEl.getAttribute("algorithm").trim().lowercase(Locale.US)
+                val privNodes = keyEl.getElementsByTagName("PrivateKey")
+                val hasPriv = (0 until privNodes.length).any { idx ->
+                    val txt = privNodes.item(idx)?.textContent.orEmpty()
+                    txt.contains("BEGIN") && txt.contains("PRIVATE KEY")
+                }
+                val certNodes = keyEl.getElementsByTagName("Certificate")
+                val certs = mutableListOf<X509Certificate>()
+                for (c in 0 until certNodes.length) {
+                    val raw = certNodes.item(c)?.textContent.orEmpty()
+                    parsePemCertificate(certFactory, raw)?.let { certs.add(it) }
+                }
+                if (algo.isNotEmpty() || certs.isNotEmpty()) {
+                    blocks.add(ParsedKeyBlock(algo, hasPriv, certs))
+                }
+            }
+        } catch (_: Exception) {
+            // Fall back to regex parsing below
+        }
+
+        if (blocks.isNotEmpty()) return blocks
+
+        val pemRegex = Regex(
+            """-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----""",
+            RegexOption.MULTILINE,
+        )
+        val fallbackCerts = pemRegex.findAll(xmlContent)
+            .mapNotNull { parsePemCertificate(certFactory, it.value) }
+            .toList()
+        if (fallbackCerts.isNotEmpty()) {
+            val inferredAlgo = when {
+                Regex("""algorithm\s*=\s*"(ecdsa|ec)"""", RegexOption.IGNORE_CASE).containsMatchIn(xmlContent) -> "ecdsa"
+                Regex("""algorithm\s*=\s*"rsa"""", RegexOption.IGNORE_CASE).containsMatchIn(xmlContent) -> "rsa"
+                else -> "unknown"
+            }
+            blocks.add(
+                ParsedKeyBlock(
+                    algorithm = inferredAlgo,
+                    hasPrivateKey = xmlContent.contains("PRIVATE KEY"),
+                    certificates = fallbackCerts,
+                )
+            )
+        }
+        return blocks
+    }
+
+    private fun extractCrlUrls(cert: X509Certificate): List<String> {
+        val extBytes = cert.getExtensionValue("2.5.29.31") ?: return emptyList()
+        val latin1 = String(extBytes, StandardCharsets.ISO_8859_1)
+        val urlRegex = Regex("""https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+""")
+        return urlRegex.findAll(latin1)
+            .map { it.value.trimEnd('.', ',', ';', ')', ']') }
+            .filter { it.length > 10 }
+            .distinct()
+            .toList()
+    }
+
+    private fun fetchX509Crl(url: String, certFactory: CertificateFactory): X509CRL? {
+        val bytes = fetchUrlBytesWithRootFallback(url) ?: return null
+        return try {
+            certFactory.generateCRL(ByteArrayInputStream(bytes)) as? X509CRL
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun classifyRootCertificate(chain: List<X509Certificate>): Pair<String, Boolean> {
+        val root = chain.lastOrNull() ?: return "" to false
+        val rootSubj = root.subjectX500Principal.name
+        val allSubjects = chain.joinToString(" | ") { it.subjectX500Principal.name }
+        val rootSerial = root.serialNumber.toString(16).lowercase(Locale.US)
+
+        if (rootSerial in KNOWN_AOSP_SW_ROOT_SERIALS ||
+            allSubjects.contains("Software Attestation", ignoreCase = true)
+        ) {
+            return "AOSP Software" to true
+        }
+
+        if (rootSubj.contains("Key Attestation CA", ignoreCase = true) &&
+            rootSubj.contains("Google LLC", ignoreCase = true)
+        ) {
+            return "Google RKP (CA1)" to false
+        }
+
+        if (rootSerial in KNOWN_GOOGLE_HW_ROOT_SERIALS ||
+            rootSubj.contains("f92009e853b6b045", ignoreCase = true) ||
+            rootSubj.contains("c8a2e9bccf597c2fb6dc4bbad2eed2cf", ignoreCase = true) ||
+            rootSubj.contains("66393230303965383533623662303435", ignoreCase = true) ||
+            (rootSubj.contains("Google", ignoreCase = true) &&
+                allSubjects.contains("TEE", ignoreCase = true))
+        ) {
+            return "Google Hardware" to false
+        }
+
+        return "Custom / Unverified" to false
+    }
+
+    private fun lookupGoogleStatusRevocation(
+        cert: X509Certificate,
+        revocationEntries: JSONObject,
+    ): String? {
+        val hex = cert.serialNumber.toString(16).lowercase(Locale.US)
+        val hexEven = if (hex.length % 2 == 1) "0$hex" else hex
+        val dec = cert.serialNumber.toString(10)
+        val candidates = listOf(hex, hexEven, dec).distinct()
+        for (key in candidates) {
+            if (!revocationEntries.has(key)) continue
+            val entry = revocationEntries.optJSONObject(key)
+            val status = entry?.optString("status", "REVOKED")?.uppercase(Locale.US).orEmpty()
+            if (status.isBlank() || status == "REVOKED" || status == "SUSPENDED") {
+                val reason = entry?.optString("reason", "").orEmpty()
+                return if (reason.isNotBlank()) "$hex ($reason)" else hex
             }
         }
         return null
@@ -894,30 +1219,41 @@ object AegisRootBridge {
             )
         }
 
-        val ecCount = Regex("""algorithm\s*=\s*"(ecdsa|ec)"""", RegexOption.IGNORE_CASE)
-            .findAll(xmlContent).count()
-        val rsaCount = Regex("""algorithm\s*=\s*"rsa"""", RegexOption.IGNORE_CASE)
-            .findAll(xmlContent).count()
-
-        val pemRegex = Regex(
-            """-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----""",
-            RegexOption.MULTILINE,
-        )
         val certFactory = CertificateFactory.getInstance("X.509")
+        val keyBlocks = extractKeyBlocks(xmlContent, certFactory)
+        val ecCount = keyBlocks.count { it.algorithm == "ecdsa" || it.algorithm == "ec" }
+            .let { if (it > 0) it else Regex("""algorithm\s*=\s*"(ecdsa|ec)"""", RegexOption.IGNORE_CASE).findAll(xmlContent).count() }
+        val rsaCount = keyBlocks.count { it.algorithm == "rsa" }
+            .let { if (it > 0) it else Regex("""algorithm\s*=\s*"rsa"""", RegexOption.IGNORE_CASE).findAll(xmlContent).count() }
+
+        val allCerts = keyBlocks.flatMap { it.certificates }
+        val certCount = allCerts.size
         val serials = mutableListOf<String>()
         var earliestDate: Date? = null
         var anyExpired = false
-        var certCount = 0
+        var anyNotYetValid = false
+        var chainValid = true
+        var isAospSoftware = false
+        val rootTypes = mutableSetOf<String>()
+        val warnings = mutableListOf<String>()
 
-        for (match in pemRegex.findAll(xmlContent)) {
-            val pem = match.value.trim()
-            try {
-                val cert = certFactory.generateCertificate(
-                    ByteArrayInputStream(pem.toByteArray(StandardCharsets.UTF_8))
-                ) as? X509Certificate ?: continue
-                certCount++
+        for (block in keyBlocks) {
+            if (!block.hasPrivateKey) {
+                chainValid = false
+                warnings.add(translateFormat("Kunci privat %s tidak ditemukan", block.algorithm.uppercase(Locale.US)))
+            }
+            val chain = block.certificates
+            if (chain.isEmpty()) continue
+
+            val (rType, isAosp) = classifyRootCertificate(chain)
+            if (rType.isNotEmpty()) rootTypes.add(rType)
+            if (isAosp) isAospSoftware = true
+
+            for (i in chain.indices) {
+                val cert = chain[i]
                 val hexSerial = cert.serialNumber.toString(16).lowercase(Locale.US)
                 if (hexSerial !in serials) serials.add(hexSerial)
+
                 val notAfter = cert.notAfter
                 if (notAfter != null) {
                     if (earliestDate == null || notAfter.before(earliestDate)) {
@@ -927,9 +1263,42 @@ object AegisRootBridge {
                         anyExpired = true
                     }
                 }
-            } catch (_: Exception) {
-                // Skip malformed individual certificate block
+                val notBefore = cert.notBefore
+                if (notBefore != null && notBefore.after(now)) {
+                    anyNotYetValid = true
+                }
+
+                // Verify DN continuity and cryptographic signature along the chain
+                if (i < chain.lastIndex) {
+                    val issuer = chain[i + 1]
+                    if (cert.issuerX500Principal != issuer.subjectX500Principal) {
+                        chainValid = false
+                    } else {
+                        try {
+                            cert.verify(issuer.publicKey)
+                        } catch (_: Exception) {
+                            chainValid = false
+                        }
+                    }
+                } else if (cert.subjectX500Principal == cert.issuerX500Principal) {
+                    try {
+                        cert.verify(cert.publicKey)
+                    } catch (_: Exception) {
+                        chainValid = false
+                    }
+                }
             }
+        }
+
+        if (ecCount == 0) {
+            warnings.add(translateText("Tidak ada kunci ECDSA di keybox"))
+        }
+        if (rsaCount == 0) {
+            warnings.add(translateText("Hanya ECDSA (tanpa pasangan kunci RSA)"))
+        }
+        val resolvedRootType = rootTypes.joinToString(" / ")
+        if (rootTypes.contains("Custom / Unverified")) {
+            warnings.add(translateText("Root CA bukan Google Attestation resmi"))
         }
 
         val earliestStr = earliestDate?.let { dateFmt.format(it) }.orEmpty()
@@ -939,6 +1308,7 @@ object AegisRootBridge {
                 ecKeyCount = ecCount,
                 rsaKeyCount = rsaCount,
                 certCount = 0,
+                chainValid = false,
                 revocationState = KeyboxRevocationState.ERROR,
                 statusMessage = translateText("Tidak ada sertifikat X.509 yang terbaca di keybox"),
                 checkedAt = timeFmt.format(now),
@@ -946,6 +1316,18 @@ object AegisRootBridge {
         }
 
         if (!checkedOnline) {
+            val localState = when {
+                anyExpired -> KeyboxRevocationState.EXPIRED
+                isAospSoftware || !chainValid || anyNotYetValid -> KeyboxRevocationState.INVALID
+                else -> KeyboxRevocationState.UNKNOWN
+            }
+            val localMsg = when {
+                anyExpired -> translateFormat("Sertifikat keybox sudah kedaluwarsa (%s)", earliestStr)
+                isAospSoftware -> translateText("Keybox AOSP Software (tidak dapat mencapai STRONG)")
+                !chainValid -> translateText("Rantai tanda tangan sertifikat tidak valid")
+                anyNotYetValid -> translateText("Sertifikat belum memasuki masa berlaku")
+                else -> translateText("Sertifikat terbaca · ketuk Cek Revokasi untuk verifikasi Google")
+            }
             return KeyboxInspection(
                 keyboxName = displayName,
                 ecKeyCount = ecCount,
@@ -954,12 +1336,11 @@ object AegisRootBridge {
                 serialHexes = serials,
                 earliestExpiry = earliestStr,
                 isExpired = anyExpired,
-                revocationState = if (anyExpired) KeyboxRevocationState.EXPIRED else KeyboxRevocationState.UNKNOWN,
-                statusMessage = if (anyExpired) {
-                    translateText("Sertifikat keybox sudah kedaluwarsa")
-                } else {
-                    translateText("Sertifikat terbaca · ketuk Cek Revokasi untuk verifikasi Google")
-                },
+                chainValid = chainValid,
+                rootType = resolvedRootType,
+                warnings = warnings,
+                revocationState = localState,
+                statusMessage = localMsg,
                 checkedAt = timeFmt.format(now),
             )
         }
@@ -973,25 +1354,74 @@ object AegisRootBridge {
                 serialHexes = serials,
                 earliestExpiry = earliestStr,
                 isExpired = anyExpired,
+                chainValid = chainValid,
+                rootType = resolvedRootType,
+                warnings = warnings,
                 revocationState = KeyboxRevocationState.ERROR,
                 statusMessage = translateText("Gagal menghubungi server revokasi Google"),
                 checkedAt = timeFmt.format(now),
             )
         }
 
-        val revoked = serials.filter { revocationEntries.has(it) }
+        val revokedDetails = mutableListOf<String>()
+        // 1. Check Google Attestation Status JSON (hex + zero-padded hex + decimal)
+        for (cert in allCerts) {
+            val hit = lookupGoogleStatusRevocation(cert, revocationEntries)
+            if (hit != null && hit !in revokedDetails) {
+                revokedDetails.add(hit)
+            }
+        }
+
+        // 2. Check X.509 CRL Distribution Points embedded in certificates (e.g. key_ca1.crl / PrivateCA CRL)
+        val crlUrls = allCerts.flatMap { extractCrlUrls(it) }.distinct()
+        var crlCheckedCount = 0
+        if (crlUrls.isNotEmpty()) {
+            val fetchedCrls = mutableListOf<X509CRL>()
+            for (crlUrl in crlUrls) {
+                fetchX509Crl(crlUrl, certFactory)?.let { crl ->
+                    fetchedCrls.add(crl)
+                    crlCheckedCount++
+                }
+            }
+            if (crlCheckedCount == 0) {
+                warnings.add(translateText("CRL sertifikat tidak dapat dijangkau"))
+            }
+            for (cert in allCerts) {
+                val isRevokedByCrl = fetchedCrls.any { crl ->
+                    crl.isRevoked(cert) || crl.getRevokedCertificate(cert.serialNumber) != null
+                }
+                if (isRevokedByCrl) {
+                    val hexSerial = cert.serialNumber.toString(16).lowercase(Locale.US)
+                    val tag = "$hexSerial (CRL)"
+                    if (revokedDetails.none { it.startsWith(hexSerial) }) {
+                        revokedDetails.add(tag)
+                    }
+                }
+            }
+        }
+
         val state = when {
-            revoked.isNotEmpty() -> KeyboxRevocationState.REVOKED
+            revokedDetails.isNotEmpty() -> KeyboxRevocationState.REVOKED
             anyExpired -> KeyboxRevocationState.EXPIRED
+            isAospSoftware || !chainValid || anyNotYetValid -> KeyboxRevocationState.INVALID
             else -> KeyboxRevocationState.VALID
         }
         val msg = when (state) {
             KeyboxRevocationState.REVOKED ->
-                translateFormat("Terdeteksi REVOKED oleh Google (%d serial dicabut)", revoked.size)
+                translateFormat("Terdeteksi REVOKED oleh Google (%d serial dicabut)", revokedDetails.size)
             KeyboxRevocationState.EXPIRED ->
                 translateFormat("Sertifikat tidak dicabut namun sudah kedaluwarsa (%s)", earliestStr)
-            KeyboxRevocationState.VALID ->
-                translateText("Valid · tidak ada serial yang dicabut oleh Google")
+            KeyboxRevocationState.INVALID -> when {
+                isAospSoftware -> translateText("Keybox AOSP Software (tidak dapat mencapai STRONG)")
+                !chainValid -> translateText("Rantai tanda tangan sertifikat tidak valid")
+                anyNotYetValid -> translateText("Sertifikat belum memasuki masa berlaku")
+                else -> translateText("Sertifikat keybox tidak valid")
+            }
+            KeyboxRevocationState.VALID -> {
+                val rootSuffix = if (resolvedRootType.isNotBlank()) " · $resolvedRootType" else ""
+                val crlSuffix = if (crlCheckedCount > 0) " · CRL OK" else ""
+                translateText("Valid · rantai & revokasi Google lulus") + rootSuffix + crlSuffix
+            }
             else -> ""
         }
 
@@ -1001,9 +1431,13 @@ object AegisRootBridge {
             rsaKeyCount = rsaCount,
             certCount = certCount,
             serialHexes = serials,
-            revokedSerials = revoked,
+            revokedSerials = revokedDetails,
             earliestExpiry = earliestStr,
             isExpired = anyExpired,
+            chainValid = chainValid,
+            rootType = resolvedRootType,
+            crlCheckedCount = crlCheckedCount,
+            warnings = warnings,
             revocationState = state,
             statusMessage = msg,
             checkedAt = timeFmt.format(now),
@@ -1020,6 +1454,9 @@ object AegisRootBridge {
               URL=${'$'}(sh "$MOD_DIR/aegis_store.sh" get keybox_url 2>/dev/null)
               NAME=${'$'}{URL##*/}
               NAME=${'$'}{NAME%%\?*}
+              if [ -z "${'$'}NAME" ] || [ "${'$'}NAME" = "raw" ]; then
+                NAME="Gist Auto (keybox.xml)"
+              fi
             fi
             echo "===NAME==="
             echo "${'$'}{NAME:-keybox.xml}"
@@ -1189,7 +1626,10 @@ object AegisRootBridge {
             val usable = if (entries != null) {
                 inspection.revocationState == KeyboxRevocationState.VALID
             } else {
-                !inspection.isExpired && inspection.certCount > 0
+                !inspection.isExpired &&
+                    inspection.certCount > 0 &&
+                    inspection.chainValid &&
+                    inspection.revocationState != KeyboxRevocationState.INVALID
             }
             if (usable) {
                 return activateVaultKeybox(item.fileName)
@@ -1519,10 +1959,37 @@ object AegisRootBridge {
         }
     }
 
-    // --- In-App Auto-Update (GitHub Releases + Root Auto-Flash) ---
+    // --- In-App Auto-Update (GitHub Releases + update.json Fallback + Root Auto-Flash) ---
     const val GITHUB_REPO = "noxbits-studio/Aegis"
     private const val GITHUB_LATEST_RELEASE_URL =
         "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
+    private const val GITHUB_RELEASES_LIST_URL =
+        "https://api.github.com/repos/$GITHUB_REPO/releases?per_page=5"
+
+    private fun buildUpdateJsonUrl(): String =
+        listOf("https:", "", "raw.githubusercontent.com", GITHUB_REPO, "main", "update.json").joinToString("/")
+
+    private fun buildReleaseTagUrl(tag: String): String =
+        listOf("https:", "", "github.com", GITHUB_REPO, "releases", "tag", tag).joinToString("/")
+
+    private fun buildLatestReleaseHtmlUrl(): String =
+        listOf("https:", "", "github.com", GITHUB_REPO, "releases", "latest").joinToString("/")
+
+    fun resolveCurrentVersionForBackground(context: Context): String {
+        val prefs = context.getSharedPreferences("aegis_prefs", Context.MODE_PRIVATE)
+        val cachedModVer = prefs.getString("last_module_version", "").orEmpty().trim()
+        if (cachedModVer.isNotEmpty()) return cachedModVer
+        val appVer = try {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty().trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (appVer.isNotEmpty()) {
+            return if (appVer.startsWith("v", ignoreCase = true)) appVer else "v$appVer"
+        }
+        return "v1.0.3-alpha"
+    }
 
     fun isRemoteVersionNewer(remoteTag: String, currentVersion: String): Boolean {
         val rClean = remoteTag.trim().removePrefix("v").removePrefix("V")
@@ -1559,14 +2026,20 @@ object AegisRootBridge {
         return rPre > cPre
     }
 
-    private fun fetchGithubLatestReleaseJson(): String? {
+    private fun fetchJsonText(
+        url: String,
+        acceptHeader: String = "application/vnd.github+json",
+        allowRootFallback: Boolean = true,
+    ): Pair<Int, String?> {
         // 1. Direct HTTPS via Android stack
         try {
-            val conn = (URL(GITHUB_LATEST_RELEASE_URL).openConnection() as HttpURLConnection).apply {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
+                instanceFollowRedirects = true
+                useCaches = false
                 connectTimeout = 10_000
                 readTimeout = 12_000
-                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("Accept", acceptHeader)
                 setRequestProperty("User-Agent", "Aegis-Android")
                 setRequestProperty("Cache-Control", "no-cache")
             }
@@ -1574,15 +2047,19 @@ object AegisRootBridge {
             if (code in 200..299) {
                 val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
                 conn.disconnect()
-                return body
+                return code to body
             }
             conn.disconnect()
-            if (code == 404) return "__NO_RELEASE__"
+            if (code == 404) return 404 to null
         } catch (_: Exception) {
-            // Fall through to root agfetch/curl fallback
+            // Fall through to optional root fallback
         }
 
+        if (!allowRootFallback) return -1 to null
+
         // 2. Fallback via root agfetch / curl
+        val qUrl = shQuote(url)
+        val qAccept = shQuote("Accept: $acceptHeader")
         val res = runRoot(
             """
             ABI=""
@@ -1591,77 +2068,172 @@ object AegisRootBridge {
               armv7*|armv8l) ABI=armeabi-v7a ;;
             esac
             if [ -n "${'$'}ABI" ] && [ -x "$MOD_DIR/bin/${'$'}ABI/agfetch" ]; then
-              "$MOD_DIR/bin/${'$'}ABI/agfetch" -T 15 "$GITHUB_LATEST_RELEASE_URL" 2>/dev/null
+              "$MOD_DIR/bin/${'$'}ABI/agfetch" -T 15 $qUrl 2>/dev/null
             elif command -v curl >/dev/null 2>&1; then
-              curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: Aegis-Android" --connect-timeout 10 --max-time 15 "$GITHUB_LATEST_RELEASE_URL" 2>/dev/null
+              curl -fsSL -H $qAccept -H "User-Agent: Aegis-Android" --connect-timeout 10 --max-time 15 $qUrl 2>/dev/null
             fi
             """.trimIndent(),
             timeoutSec = 25L,
         )
-        if (res.isSuccess && res.stdout.trimStart().startsWith("{")) {
-            return res.stdout
+        val trimmed = res.stdout.trimStart()
+        if (res.isSuccess && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
+            return 200 to res.stdout
         }
-        return null
+        return -1 to null
     }
 
-    fun checkForGithubUpdate(currentVersion: String): AppUpdateInfo {
-        val raw = fetchGithubLatestReleaseJson()
-        if (raw == null) {
-            return AppUpdateInfo(
-                currentVersion = currentVersion,
-                errorMessage = translateText("Gagal memeriksa pembaruan dari GitHub"),
-            )
+    private fun parseGithubReleaseObject(json: JSONObject, currentVersion: String): AppUpdateInfo {
+        val tag = json.optString("tag_name", "").trim()
+        val title = json.optString("name", "").trim().ifBlank { "Aegis $tag" }
+        val body = json.optString("body", "").trim()
+        val htmlUrl = json.optString("html_url", "").trim()
+            .ifBlank { buildLatestReleaseHtmlUrl() }
+
+        var zipUrl = ""
+        var assetName = ""
+        var assetSize = 0L
+        val assets = json.optJSONArray("assets")
+        if (assets != null) {
+            for (i in 0 until assets.length()) {
+                val obj = assets.optJSONObject(i) ?: continue
+                val name = obj.optString("name", "")
+                if (name.endsWith(".zip", ignoreCase = true)) {
+                    zipUrl = obj.optString("browser_download_url", "")
+                    assetName = name
+                    assetSize = obj.optLong("size", 0L)
+                    break
+                }
+            }
         }
-        if (raw == "__NO_RELEASE__") {
+
+        val newer = tag.isNotEmpty() && isRemoteVersionNewer(tag, currentVersion)
+        return AppUpdateInfo(
+            currentVersion = currentVersion,
+            latestTag = tag.ifBlank { currentVersion },
+            title = title,
+            changelog = body,
+            zipUrl = zipUrl,
+            assetName = assetName,
+            assetSizeBytes = assetSize,
+            htmlUrl = htmlUrl,
+            isUpdateAvailable = newer,
+        )
+    }
+
+    private fun fetchFromUpdateJson(currentVersion: String, allowRootFallback: Boolean): AppUpdateInfo? {
+        val (_, raw) = fetchJsonText(
+            url = appendCacheBuster(buildUpdateJsonUrl()),
+            acceptHeader = "application/json",
+            allowRootFallback = allowRootFallback,
+        )
+        if (raw.isNullOrBlank()) return null
+        return try {
+            val json = JSONObject(raw)
+            val tag = json.optString("version", "").trim()
+            if (tag.isEmpty()) return null
+            val zipUrl = json.optString("zipUrl", "").trim()
+            val changelogUrl = json.optString("changelog", "").trim()
+            val changelogBody = if (changelogUrl.startsWith("https://")) {
+                fetchJsonText(
+                    url = appendCacheBuster(changelogUrl),
+                    acceptHeader = "text/plain",
+                    allowRootFallback = false,
+                ).second?.trim().orEmpty()
+            } else {
+                ""
+            }
+            val assetName = zipUrl.substringAfterLast('/').substringBefore('?')
+            val newer = isRemoteVersionNewer(tag, currentVersion)
+            AppUpdateInfo(
+                currentVersion = currentVersion,
+                latestTag = tag,
+                title = "Aegis $tag",
+                changelog = changelogBody,
+                zipUrl = zipUrl,
+                assetName = assetName,
+                assetSizeBytes = 0L,
+                htmlUrl = buildReleaseTagUrl(tag),
+                isUpdateAvailable = newer,
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun checkForGithubUpdate(
+        currentVersion: String,
+        allowRootFallback: Boolean = true,
+    ): AppUpdateInfo {
+        var bestCandidate: AppUpdateInfo? = null
+        var anyNetworkSuccess = false
+
+        // 1. Check /releases/latest (official stable/latest release)
+        val (latestCode, latestRaw) = fetchJsonText(
+            url = GITHUB_LATEST_RELEASE_URL,
+            allowRootFallback = allowRootFallback,
+        )
+        if (latestCode == 200 && !latestRaw.isNullOrBlank()) {
+            anyNetworkSuccess = true
+            try {
+                bestCandidate = parseGithubReleaseObject(JSONObject(latestRaw), currentVersion)
+            } catch (_: Exception) {
+                // Ignore parse failure and try releases list
+            }
+        } else if (latestCode == 404) {
+            anyNetworkSuccess = true
+        }
+
+        // 2. Also check /releases?per_page=5 so pre-releases (-alpha / -beta) are detected
+        if (bestCandidate == null || !bestCandidate.isUpdateAvailable) {
+            val (listCode, listRaw) = fetchJsonText(
+                url = GITHUB_RELEASES_LIST_URL,
+                allowRootFallback = allowRootFallback,
+            )
+            if (listCode == 200 && !listRaw.isNullOrBlank()) {
+                anyNetworkSuccess = true
+                try {
+                    val arr = JSONArray(listRaw)
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        if (obj.optBoolean("draft", false)) continue
+                        val parsed = parseGithubReleaseObject(obj, currentVersion)
+                        if (bestCandidate == null ||
+                            isRemoteVersionNewer(parsed.latestTag, bestCandidate.latestTag)
+                        ) {
+                            bestCandidate = parsed
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Ignore parse failure
+                }
+            }
+        }
+
+        // 3. Fallback to update.json (same endpoint KernelSU uses; avoids GitHub API rate limits)
+        if (bestCandidate == null || !bestCandidate.isUpdateAvailable) {
+            val fromUpdateJson = fetchFromUpdateJson(currentVersion, allowRootFallback)
+            if (fromUpdateJson != null) {
+                anyNetworkSuccess = true
+                if (bestCandidate == null ||
+                    isRemoteVersionNewer(fromUpdateJson.latestTag, bestCandidate.latestTag)
+                ) {
+                    bestCandidate = fromUpdateJson
+                }
+            }
+        }
+
+        if (bestCandidate != null) return bestCandidate
+        if (anyNetworkSuccess) {
             return AppUpdateInfo(
                 currentVersion = currentVersion,
                 latestTag = currentVersion,
                 isUpdateAvailable = false,
             )
         }
-        return try {
-            val json = JSONObject(raw)
-            val tag = json.optString("tag_name", "").trim()
-            val title = json.optString("name", "").trim().ifBlank { "Aegis $tag" }
-            val body = json.optString("body", "").trim()
-            val htmlUrl = json.optString("html_url", "").trim()
-                .ifBlank { "https://github.com/$GITHUB_REPO/releases/latest" }
-
-            var zipUrl = ""
-            var assetName = ""
-            var assetSize = 0L
-            val assets = json.optJSONArray("assets")
-            if (assets != null) {
-                for (i in 0 until assets.length()) {
-                    val obj = assets.optJSONObject(i) ?: continue
-                    val name = obj.optString("name", "")
-                    if (name.endsWith(".zip", ignoreCase = true)) {
-                        zipUrl = obj.optString("browser_download_url", "")
-                        assetName = name
-                        assetSize = obj.optLong("size", 0L)
-                        break
-                    }
-                }
-            }
-
-            val newer = tag.isNotEmpty() && isRemoteVersionNewer(tag, currentVersion)
-            AppUpdateInfo(
-                currentVersion = currentVersion,
-                latestTag = tag.ifBlank { currentVersion },
-                title = title,
-                changelog = body,
-                zipUrl = zipUrl,
-                assetName = assetName,
-                assetSizeBytes = assetSize,
-                htmlUrl = htmlUrl,
-                isUpdateAvailable = newer,
-            )
-        } catch (e: Exception) {
-            AppUpdateInfo(
-                currentVersion = currentVersion,
-                errorMessage = e.message ?: translateText("Gagal membaca data rilis GitHub"),
-            )
-        }
+        return AppUpdateInfo(
+            currentVersion = currentVersion,
+            errorMessage = translateText("Gagal memeriksa pembaruan dari GitHub"),
+        )
     }
 
     fun downloadAndFlashUpdate(zipUrl: String): ShellResult {

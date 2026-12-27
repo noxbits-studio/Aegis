@@ -52,7 +52,7 @@ ag_default() {
         auto_fp|auto_keybox|rom_spoof_block|logcat_cleanup|prop_unify|denylist_gms|auto_target) echo 1 ;;
         custom_keybox|custom_pif|spoof_patch_props|force_patch_props|hide_rom_markers|adguard_hosts) echo 0 ;;
         interval_sec) echo 3600 ;;
-        keybox_url) echo "https://gist.githubusercontent.com/noxbits-studio/3df96d7fefeb5ce699ed518b1b709fa6/raw/Keybox-001.xml" ;;
+        keybox_url) echo "https://gist.githubusercontent.com/noxbits-studio/3df96d7fefeb5ce699ed518b1b709fa6/raw" ;;
         adguard_url) echo "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts" ;;
         *) echo "" ;;
     esac
@@ -83,10 +83,34 @@ _kv_del() {
     return 0
 }
 
+# Normalize Gist URLs so pinned commit hashes or legacy filenames never freeze updates.
+ag_normalize_keybox_url() {
+    _u=$(printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    [ -n "$_u" ] || { ag_default keybox_url; unset _u; return 0; }
+    _def=$(ag_default keybox_url)
+    case "$_u" in
+        *3df96d7fefeb5ce699ed518b1b709fa6*)
+            printf '%s\n' "$_def"
+            unset _u _def
+            return 0
+            ;;
+    esac
+    # Convert human gist page URL to raw gist URL
+    _u=$(printf '%s' "$_u" | sed -E 's#^https?://gist\.github\.com/([^/]+/[^/?#]+).*#https://gist.githubusercontent.com/\1/raw#')
+    # Strip 40-char pinned commit hash after /raw/ so updates always fetch latest revision
+    _u=$(printf '%s' "$_u" | sed -E 's#(/raw)/[0-9a-fA-F]{40}(/|$)#\1\2#')
+    printf '%s\n' "$_u"
+    unset _u _def
+    return 0
+}
+
 # --- settings -------------------------------------------------------------
 ag_get() {
     _v=$(_kv_get "$AG_CONF" "$1")
     [ -n "$_v" ] || _v=${2:-$(ag_default "$1")}
+    if [ "$1" = "keybox_url" ]; then
+        _v=$(ag_normalize_keybox_url "$_v")
+    fi
     echo "$_v"
     unset _v
     return 0

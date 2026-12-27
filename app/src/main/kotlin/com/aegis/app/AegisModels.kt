@@ -21,7 +21,7 @@ data class AegisConfig(
 ) {
     companion object {
         const val DEFAULT_KEYBOX_URL =
-            "https://gist.githubusercontent.com/noxbits-studio/3df96d7fefeb5ce699ed518b1b709fa6/raw/Keybox-001.xml"
+            "https://gist.githubusercontent.com/noxbits-studio/3df96d7fefeb5ce699ed518b1b709fa6/raw"
     }
 }
 
@@ -59,7 +59,7 @@ data class BetaCanaryCache(
 data class AegisSystemStatus(
     val rootGranted: Boolean = false,
     val moduleInstalled: Boolean = false,
-    val moduleVersion: String = "v1.0.2-alpha",
+    val moduleVersion: String = "v1.0.3-alpha",
     val keyboxPresent: Boolean = false,
     val keyboxValid: Boolean = false,
     val keyboxBytes: Long = 0L,
@@ -99,6 +99,7 @@ enum class KeyboxRevocationState {
     VALID,
     REVOKED,
     EXPIRED,
+    INVALID,
     ERROR,
 }
 
@@ -111,6 +112,10 @@ data class KeyboxInspection(
     val revokedSerials: List<String> = emptyList(),
     val earliestExpiry: String = "",
     val isExpired: Boolean = false,
+    val chainValid: Boolean = true,
+    val rootType: String = "",
+    val crlCheckedCount: Int = 0,
+    val warnings: List<String> = emptyList(),
     val revocationState: KeyboxRevocationState = KeyboxRevocationState.UNKNOWN,
     val statusMessage: String = "",
     val checkedAt: String = "",
